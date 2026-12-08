@@ -54,7 +54,7 @@ jobs:
         env:
           DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
-          docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
+          docker compose -f $env:COMPOSE_FILE up -d db-postgres
           Write-Host "Waiting for PostgreSQL to initialize..."
           Start-Sleep -Seconds 15
 
