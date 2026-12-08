@@ -51,8 +51,6 @@ jobs:
       # 3. Поднятие PostgreSQL (используем имя сервиса из твоего prod-файла)
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
-        env:
-          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
         run: |
           docker compose -f $env:COMPOSE_FILE up -d db-postgres
           Write-Host "Waiting for PostgreSQL to initialize..."
@@ -66,7 +64,7 @@ jobs:
           docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader `
             --with "include drop" `
             "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
-            "postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost"
+            "postgresql://postgres:pgpass@mattermost-postgres/mattermost"
 
       # 5. Установка флага
       - name: Mark Migration as Completed

@@ -23,7 +23,7 @@ services:
     container_name: mattermost-postgres
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=${DB_POSTGRES_PASSWORD}
+      - POSTGRES_PASSWORD=pgpass
       - POSTGRES_DB=mattermost
     volumes:
       - postgres_data:/var/lib/postgresql/data
