@@ -45,14 +45,13 @@ jobs:
             Write-Error "Legacy MySQL container is not running!"
             exit 1
           }
-
+          
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           Write-Host "Force removing old Postgres volume to apply new password..."
+          # Этой команды достаточно, она сама удаляет контейнер и его том
           docker compose -f $env:COMPOSE_FILE down -v
-          docker volume rm task_4.1_postgres_data 2>$null
-          docker volume rm actions_runner_postgres_data 2>$null
           
           Write-Host "Starting fresh PostgreSQL..."
           docker compose -f $env:COMPOSE_FILE up -d db-postgres
