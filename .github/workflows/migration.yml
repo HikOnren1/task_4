@@ -13,13 +13,14 @@ jobs:
     runs-on: self-hosted
     defaults:
       run:
-        shell: bash
+        # Явно указываем путь к Git Bash, чтобы Windows не искал WSL
+        shell: 'C:\Program Files\Git\bin\bash.exe {0}'
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 1. Проверка идемпотентности: выполнялась ли миграция ранее?
+      # 1. Проверка идемпотентности
       - name: Check Migration Status
         id: check_status
         run: |
@@ -31,7 +32,7 @@ jobs:
             echo "already_migrated=false" >> $GITHUB_OUTPUT
           fi
 
-      # 2. Создание резервной копии MySQL перед началом работ
+      # 2. Бэкап MySQL
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
@@ -45,18 +46,18 @@ jobs:
             exit 1
           fi
 
-      # 3. Поднятие целевого контейнера PostgreSQL для приема данных
+      # 3. Поднятие PostgreSQL
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         env:
           DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
-          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
         run: |
-          docker compose -f $COMPOSE_FILE up -d db-postgres
+          # ИСПРАВЛЕНО: вызываем сервис mattermost-postgres, как в твоем prod файле
+          docker compose -f $COMPOSE_FILE up -d mattermost-postgres
           echo "Waiting for PostgreSQL to initialize..."
           sleep 15
 
-      # 4. Гетерогенная миграция данных с помощью pgloader
+      # 4. Перенос данных
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
@@ -66,16 +67,15 @@ jobs:
             mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost \
             postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost
 
-      # 5. Установка маркерного флаг-файла успешной миграции
+      # 5. Установка флага
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: touch $HOME/.mattermost_migration_completed
 
-      # 6. Остановка старого стека и развертывание обновленного продакшн-стека
+      # 6. Развертывание прода
       - name: Deploy Upgraded Stack
         env:
           DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
-          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
         run: |
           echo "Stopping legacy containers if running..."
           docker rm -f mattermost mattermost-mysql 2>/dev/null || true
@@ -84,7 +84,7 @@ jobs:
           echo "Waiting for Mattermost to apply internal database updates..."
           sleep 30
 
-      # 7. Автоматическое тестирование работоспособности
+      # 7. Health Check
       - name: Run Health Checks & Verify Data
         run: |
           echo "Running Smoke Tests..."
