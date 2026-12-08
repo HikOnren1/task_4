@@ -4,6 +4,11 @@ on:
   push:
     branches: [ "migration" ]
   workflow_dispatch:
+    inputs:
+      force_migration:
+        description: 'Force migration (ignore flag file)'
+        required: false
+        default: 'false'
 
 env:
   COMPOSE_FILE: docker-compose.prod.yml
@@ -19,6 +24,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # 0. Самоочистка (если включен Force mode)
+      - name: Pre-cleanup (Force mode)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.force_migration == 'true'
+        run: |
+          Write-Host "Force mode enabled: cleaning up flag and prod containers..."
+          Remove-Item -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force -ErrorAction SilentlyContinue
+          docker rm -f mattermost 2>$null
+          docker rm -f mattermost-postgres 2>$null
+
+      # 1. Проверка идемпотентности
       - name: Check Migration Status
         id: check_status
         run: |
@@ -31,26 +46,35 @@ jobs:
             Add-Content -Path $env:GITHUB_OUTPUT -Value "already_migrated=false"
           }
 
+      # 2. Принудительно поднимаем MySQL, если он выключен
+      - name: Ensure Legacy MySQL is Running
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          Write-Host "Checking if Legacy MySQL is running..."
+          $mysqlRunning = docker ps --format '{{.Names}}' | Select-String -Pattern "mattermost-mysql" -Quiet
+          if (-not $mysqlRunning) {
+            Write-Host "MySQL is not running. Starting it..."
+            docker compose -f legacy/docker-compose.yml up -d mattermost-mysql
+            Write-Host "Waiting 15s for MySQL to initialize..."
+            Start-Sleep -Seconds 15
+          } else {
+            Write-Host "MySQL is already running."
+          }
+
+      # 3. Бэкап MySQL
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
           Write-Host "Creating backup: $backupName"
-          $mysqlRunning = docker ps --format '{{.Names}}' | Select-String -Pattern "mattermost-mysql" -Quiet
-          
-          if ($mysqlRunning) {
-            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
-            Write-Host "Backup saved as $backupName"
-          } else {
-            Write-Error "Legacy MySQL container is not running!"
-            exit 1
-          }
+          docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
+          Write-Host "Backup saved as $backupName"
 
+      # 4. Полная очистка и запуск чистой PostgreSQL
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           Write-Host "Force removing old Postgres volume to apply new password..."
-          # Этой команды достаточно, она сама удаляет контейнер и его том
           docker compose -f $env:COMPOSE_FILE down -v
           
           Write-Host "Starting fresh PostgreSQL..."
@@ -58,39 +82,43 @@ jobs:
           Write-Host "Waiting for PostgreSQL to initialize..."
           Start-Sleep -Seconds 15
 
-      # ТЕСТОВЫЙ ШАГ: Проверяем, пускает ли база с паролем pgpass
+      # 5. Тест подключения к PostgreSQL (чтобы убедиться, что пароль pgpass работает)
       - name: Test Postgres Connection
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           Write-Host "Testing connection to Postgres..."
           docker run --rm --network=mattermost_network -e PGPASSWORD=pgpass postgres:15-alpine psql -h mattermost-postgres -U postgres -d mattermost -c "SELECT 1;"
 
+      # 6. Перенос данных
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           Write-Host "Migrating data..."
-          # Передаем пароль через переменную окружения PGPASSWORD, а в URL не пишем
           docker run --rm --network=mattermost_network -e PGPASSWORD=pgpass mattermost/mattermost-pgloader:latest pgloader `
             --with "include drop" `
             "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
             "postgresql://postgres@mattermost-postgres/mattermost"
 
+      # 7. Установка флага
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           New-Item -ItemType File -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force
+          Write-Host "Flag file created."
 
+      # 8. Развертывание нового стека
       - name: Deploy Upgraded Stack
         run: |
-          # ... (начало шага оставляем как было)
-          Write-Host "Waiting for Mattermost to apply internal database updates (60s)..."
-          Start-Sleep -Seconds 60
+          Write-Host "Stopping legacy containers..."
+          docker rm -f mattermost 2>$null
+          docker rm -f mattermost-mysql 2>$null
           
           Write-Host "Launching Upgraded Mattermost Stack..."
           docker compose -f $env:COMPOSE_FILE up -d --build --remove-orphans
-          Write-Host "Waiting for Mattermost to start (30s)..."
-          Start-Sleep -Seconds 30
+          Write-Host "Waiting for Mattermost to apply internal database updates (60s)..."
+          Start-Sleep -Seconds 60
 
+      # 9. Health Check с повторными попытками
       - name: Run Health Checks & Verify Data
         run: |
           Write-Host "Running smoke tests with retries..."
@@ -100,7 +128,6 @@ jobs:
           
           while ($retryCount -lt $maxRetries) {
               try {
-                  # Добавляем 127.0.0.1 вместо localhost, чтобы избежать проблем с IPv6 на Windows
                   $response = Invoke-WebRequest -Uri "http://127.0.0.1:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 5
                   if ($response.StatusCode -eq 200) {
                       $success = $true
