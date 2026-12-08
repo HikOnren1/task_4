@@ -4,6 +4,11 @@ on:
   push:
     branches: [ "migration" ]
   workflow_dispatch:
+    inputs:
+      force_migration:
+        description: 'Force migration (ignore flag file)'
+        required: false
+        default: 'false'
 
 env:
   COMPOSE_FILE: docker-compose.prod.yml
@@ -18,6 +23,16 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # 0. Самоочистка (Если запустили вручную, удаляем флаг и старые контейнеры)
+      - name: Pre-cleanup (Force mode)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.force_migration == 'true'
+        run: |
+          Write-Host "Force mode enabled: cleaning up flag and containers..."
+          Remove-Item -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force -ErrorAction SilentlyContinue
+          docker rm -f mattermost 2>$null
+          docker rm -f mattermost-mysql 2>$null
+          docker rm -f mattermost-postgres 2>$null
 
       # 1. Проверка идемпотентности
       - name: Check Migration Status
@@ -41,7 +56,6 @@ jobs:
           $mysqlRunning = docker ps --format '{{.Names}}' | Select-String -Pattern "mattermost-mysql" -Quiet
           
           if ($mysqlRunning) {
-            # Кодировка UTF8 обязательна, иначе Windows ломает файл дампа
             docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
             Write-Host "Backup saved as $backupName"
           } else {
@@ -67,15 +81,20 @@ jobs:
             "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
             "postgresql://mmuser:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost"
 
-      # 5. Установка флага успешной миграции
+      # 5. Установка флага
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           New-Item -ItemType File -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force
 
-      # 6. Развертывание продакшн-стека
+      # 6. Развертывание продакшн-стека (УБИВАЕМ СТАРЫЕ КОНТЕЙНЕРЫ)
       - name: Deploy Upgraded Stack
         run: |
+          Write-Host "Stopping and removing legacy containers to free up names..."
+          # Убиваем старые контейнеры принудительно, если они висят
+          docker rm -f mattermost 2>$null
+          docker rm -f mattermost-mysql 2>$null
+          
           Write-Host "Launching Upgraded Mattermost Stack..."
           docker compose -f $env:COMPOSE_FILE up -d --remove-orphans
           Write-Host "Waiting for Mattermost to start (30s)..."
