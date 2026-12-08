@@ -4,11 +4,6 @@ on:
   push:
     branches: [ "migration" ]
   workflow_dispatch:
-    inputs:
-      force_migration:
-        description: 'Force migration (ignore flag file)'
-        required: false
-        default: 'false'
 
 env:
   COMPOSE_FILE: docker-compose.prod.yml
@@ -18,102 +13,85 @@ jobs:
     runs-on: self-hosted
     defaults:
       run:
-        shell: powershell
+        shell: bash
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 0. Самоочистка (Удаляем ТОЛЬКО флаг и контейнеры ПРОДА, MySQL не трогаем!)
-      - name: Pre-cleanup (Force mode)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.force_migration == 'true'
-        run: |
-          Write-Host "Force mode enabled: cleaning up flag and prod containers..."
-          Remove-Item -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force -ErrorAction SilentlyContinue
-          docker rm -f mattermost 2>$null
-          docker rm -f mattermost-postgres 2>$null
-
-      # 1. Проверка идемпотентности
+      # 1. Проверка идемпотентности: выполнялась ли миграция ранее?
       - name: Check Migration Status
         id: check_status
         run: |
-          $flagFile = "$env:USERPROFILE\.mattermost_migration_completed"
-          if (Test-Path $flagFile) {
-            Write-Host "Database already migrated. Skipping data transfer."
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "already_migrated=true"
-          } else {
-            Write-Host "Migration required."
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "already_migrated=false"
-          }
+          if [ -f "$HOME/.mattermost_migration_completed" ]; then
+            echo "Database already migrated to PostgreSQL. Skipping data transfer."
+            echo "already_migrated=true" >> $GITHUB_OUTPUT
+          else
+            echo "Migration required."
+            echo "already_migrated=false" >> $GITHUB_OUTPUT
+          fi
 
-      # 2. Поднимаем старый стек, чтобы было откуда брать данные
-      - name: Ensure Legacy MySQL is Running
-        if: steps.check_status.outputs.already_migrated == 'false'
-        run: |
-          Write-Host "Starting legacy MySQL stack for migration..."
-          docker compose -f legacy/docker-compose.yml up -d mattermost-mysql
-          Write-Host "Waiting for MySQL to initialize (10s)..."
-          Start-Sleep -Seconds 10
-
-      # 3. Бэкап MySQL (пароль берется изнутри контейнера)
+      # 2. Создание резервной копии MySQL перед началом работ
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
-          Write-Host "Creating backup: $backupName"
-          docker exec mattermost-mysql sh -c 'mysqldump -u root -p"$MYSQL_ROOT_PASSWORD" mattermost' | Out-File -FilePath $backupName -Encoding utf8
-          Write-Host "Backup saved as $backupName"
+          echo "Creating timestamped backup of MySQL..."
+          BACKUP_NAME="mattermost_mysql_backup_${{ github.run_id }}.sql"
+          if docker ps | grep -q "mattermost-mysql"; then
+            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $BACKUP_NAME
+            echo "Backup successfully saved as $BACKUP_NAME"
+          else
+            echo "Error: Legacy MySQL container is not running!"
+            exit 1
+          fi
 
-      # 4. Поднятие PostgreSQL
+      # 3. Поднятие целевого контейнера PostgreSQL для приема данных
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
         run: |
-          docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
-          Write-Host "Waiting for PostgreSQL to initialize (15s)..."
-          Start-Sleep -Seconds 15
+          docker compose -f $COMPOSE_FILE up -d db-postgres
+          echo "Waiting for PostgreSQL to initialize..."
+          sleep 15
 
-      # 5. Перенос данных pgloader (пароли жестко прописаны из compose-файлов)
+      # 4. Гетерогенная миграция данных с помощью pgloader
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          Write-Host "Migrating data..."
-          docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader `
-            --with "include drop" `
-            "mysql://root:MM_ROOT_PASSWORD@mattermost-mysql/mattermost" `
-            "postgresql://mmuser:MM_PG_PASSWORD@mattermost-postgres/mattermost"
+          echo "Migrating schema and data from MySQL to PostgreSQL..."
+          docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader \
+            --with "include drop" \
+            mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost \
+            postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost
 
-      # 6. Установка флага
+      # 5. Установка маркерного флаг-файла успешной миграции
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
-        run: |
-          New-Item -ItemType File -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force
-          Write-Host "Flag file created."
+        run: touch $HOME/.mattermost_migration_completed
 
-      # 7. Развертывание продакшн-стека (Убиваем старые контейнеры)
+      # 6. Остановка старого стека и развертывание обновленного продакшн-стека
       - name: Deploy Upgraded Stack
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
         run: |
-          Write-Host "Migration done. Removing legacy containers to free up names and ports..."
-          docker rm -f mattermost 2>$null
-          docker rm -f mattermost-mysql 2>$null
-          
-          Write-Host "Launching Upgraded Mattermost Stack..."
-          docker compose -f $env:COMPOSE_FILE up -d --remove-orphans
-          Write-Host "Waiting for Mattermost to start (30s)..."
-          Start-Sleep -Seconds 30
+          echo "Stopping legacy containers if running..."
+          docker rm -f mattermost mattermost-mysql 2>/dev/null || true
+          echo "Launching Upgraded Mattermost Stack..."
+          docker compose -f $COMPOSE_FILE up -d --build --remove-orphans
+          echo "Waiting for Mattermost to apply internal database updates..."
+          sleep 30
 
-      # 8. Health Check
+      # 7. Автоматическое тестирование работоспособности
       - name: Run Health Checks & Verify Data
         run: |
-          Write-Host "Running smoke tests..."
-          try {
-            $response = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 10
-            if ($response.StatusCode -eq 200) {
-              Write-Host "Mattermost upgraded successfully and running on Postgres!"
-            } else {
-              throw "Unexpected status code: $($response.StatusCode)"
-            }
-          } catch {
-            Write-Error "Application health check failed."
-            docker compose -f $env:COMPOSE_FILE logs
+          echo "Running Smoke Tests..."
+          if curl -f http://localhost:8065/api/v4/system/ping; then
+            echo "Mattermost upgraded successfully and running on Postgres!"
+          else
+            echo "Application health check failed. Fetching logs..."
+            docker compose -f $COMPOSE_FILE logs
             exit 1
-          }
+          fi
