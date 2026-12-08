@@ -19,73 +19,76 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 1. Проверка идемпотентности (флаг-файл)
+      # 1. Проверка идемпотентности
       - name: Check Migration Status
         id: check_status
         run: |
           $flagFile = "$env:USERPROFILE\.mattermost_migration_completed"
           if (Test-Path $flagFile) {
-            Write-Host "✓ Database already migrated. Skipping data transfer."
-            "already_migrated=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Database already migrated. Skipping data transfer."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "already_migrated=true"
           } else {
-            Write-Host "⚠ Migration required."
-            "already_migrated=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Migration required."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "already_migrated=false"
           }
 
-      # 2. Бэкап MySQL (только если миграции ещё не было)
+      # 2. Бэкап MySQL
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
           Write-Host "Creating backup: $backupName"
-          if (docker ps --format "{{.Names}}" | Select-String "mattermost-mysql") {
-            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $backupName
-            Write-Host "✓ Backup saved as $backupName"
+          $mysqlRunning = docker ps --format '{{.Names}}' | Select-String -Pattern "mattermost-mysql" -Quiet
+          
+          if ($mysqlRunning) {
+            # Кодировка UTF8 обязательна, иначе Windows ломает файл дампа
+            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
+            Write-Host "Backup saved as $backupName"
           } else {
             Write-Error "Legacy MySQL container is not running!"
             exit 1
           }
 
-      # 3. Поднять PostgreSQL
+      # 3. Поднятие PostgreSQL
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
           Write-Host "Waiting for PostgreSQL to initialize..."
-          Start-Sleep -Seconds 10
+          Start-Sleep -Seconds 15
 
-      # 4. pgloader с include drop (идемпотентность)
+      # 4. Перенос данных pgloader
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          Write-Host "Migrating schema and data from MySQL to PostgreSQL..."
-          docker run --rm --network=mattermost-migration_mattermost_network mattermost/mattermost-pgloader:latest pgloader `
+          Write-Host "Migrating data..."
+          docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader `
             --with "include drop" `
             "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
             "postgresql://mmuser:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost"
 
-      # 5. Установить флаг-файл
+      # 5. Установка флага успешной миграции
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           New-Item -ItemType File -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force
 
-      # 6. Развернуть продакшн-стек
+      # 6. Развертывание продакшн-стека
       - name: Deploy Upgraded Stack
         run: |
-          Write-Host "Launching upgraded Mattermost stack..."
+          Write-Host "Launching Upgraded Mattermost Stack..."
           docker compose -f $env:COMPOSE_FILE up -d --remove-orphans
-          Write-Host "Waiting for Mattermost to start..."
+          Write-Host "Waiting for Mattermost to start (30s)..."
           Start-Sleep -Seconds 30
 
-      # 7. Health check
+      # 7. Health Check
       - name: Run Health Checks & Verify Data
         run: |
           Write-Host "Running smoke tests..."
           try {
             $response = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 10
             if ($response.StatusCode -eq 200) {
-              Write-Host "✓ Mattermost upgraded successfully and running on Postgres!"
+              Write-Host "Mattermost upgraded successfully and running on Postgres!"
             } else {
               throw "Unexpected status code: $($response.StatusCode)"
             }
