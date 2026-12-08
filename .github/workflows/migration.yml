@@ -24,14 +24,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 0. Самоочистка (Если запустили вручную, удаляем флаг и старые контейнеры)
+      # 0. Самоочистка (Удаляем ТОЛЬКО флаг и контейнеры ПРОДА, MySQL не трогаем!)
       - name: Pre-cleanup (Force mode)
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.force_migration == 'true'
         run: |
-          Write-Host "Force mode enabled: cleaning up flag and containers..."
+          Write-Host "Force mode enabled: cleaning up flag and prod containers..."
           Remove-Item -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force -ErrorAction SilentlyContinue
           docker rm -f mattermost 2>$null
-          docker rm -f mattermost-mysql 2>$null
           docker rm -f mattermost-postgres 2>$null
 
       # 1. Проверка идемпотентности
@@ -47,23 +46,25 @@ jobs:
             Add-Content -Path $env:GITHUB_OUTPUT -Value "already_migrated=false"
           }
 
-      # 2. Бэкап MySQL
+      # 2. Поднимаем старый стек, чтобы было откуда брать данные
+      - name: Ensure Legacy MySQL is Running
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          Write-Host "Starting legacy MySQL stack for migration..."
+          docker compose -f legacy/docker-compose.yml up -d mattermost-mysql
+          Start-Sleep -Seconds 10
+
+      # 3. Бэкап MySQL
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
           Write-Host "Creating backup: $backupName"
-          $mysqlRunning = docker ps --format '{{.Names}}' | Select-String -Pattern "mattermost-mysql" -Quiet
-          
-          if ($mysqlRunning) {
-            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
-            Write-Host "Backup saved as $backupName"
-          } else {
-            Write-Error "Legacy MySQL container is not running!"
-            exit 1
-          }
+          # Теперь база гарантированно запущена
+          docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
+          Write-Host "Backup saved as $backupName"
 
-      # 3. Поднятие PostgreSQL
+      # 4. Поднятие PostgreSQL
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
@@ -71,7 +72,7 @@ jobs:
           Write-Host "Waiting for PostgreSQL to initialize..."
           Start-Sleep -Seconds 15
 
-      # 4. Перенос данных pgloader
+      # 5. Перенос данных pgloader
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
@@ -81,17 +82,17 @@ jobs:
             "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
             "postgresql://mmuser:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost"
 
-      # 5. Установка флага
+      # 6. Установка флага
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           New-Item -ItemType File -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force
 
-      # 6. Развертывание продакшн-стека (УБИВАЕМ СТАРЫЕ КОНТЕЙНЕРЫ)
+      # 7. Развертывание продакшн-стека (ТЕПЕРЬ убиваем старый MySQL)
       - name: Deploy Upgraded Stack
         run: |
-          Write-Host "Stopping and removing legacy containers to free up names..."
-          # Убиваем старые контейнеры принудительно, если они висят
+          Write-Host "Migration done. Removing legacy containers to free up names and ports..."
+          # Принудительно убиваем старую версию Mattermost и MySQL
           docker rm -f mattermost 2>$null
           docker rm -f mattermost-mysql 2>$null
           
@@ -100,7 +101,7 @@ jobs:
           Write-Host "Waiting for Mattermost to start (30s)..."
           Start-Sleep -Seconds 30
 
-      # 7. Health Check
+      # 8. Health Check
       - name: Run Health Checks & Verify Data
         run: |
           Write-Host "Running smoke tests..."
