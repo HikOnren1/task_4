@@ -45,7 +45,7 @@ jobs:
             Write-Error "Legacy MySQL container is not running!"
             exit 1
           }
-          
+
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
@@ -82,9 +82,9 @@ jobs:
 
       - name: Deploy Upgraded Stack
         run: |
-          Write-Host "Stopping legacy containers..."
-          docker rm -f mattermost 2>$null
-          docker rm -f mattermost-mysql 2>$null
+          # ... (начало шага оставляем как было)
+          Write-Host "Waiting for Mattermost to apply internal database updates (60s)..."
+          Start-Sleep -Seconds 60
           
           Write-Host "Launching Upgraded Mattermost Stack..."
           docker compose -f $env:COMPOSE_FILE up -d --build --remove-orphans
@@ -93,16 +93,30 @@ jobs:
 
       - name: Run Health Checks & Verify Data
         run: |
-          Write-Host "Running smoke tests..."
-          try {
-            $response = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 10
-            if ($response.StatusCode -eq 200) {
+          Write-Host "Running smoke tests with retries..."
+          $maxRetries = 12
+          $retryCount = 0
+          $success = $false
+          
+          while ($retryCount -lt $maxRetries) {
+              try {
+                  # Добавляем 127.0.0.1 вместо localhost, чтобы избежать проблем с IPv6 на Windows
+                  $response = Invoke-WebRequest -Uri "http://127.0.0.1:8065/api/v4/system/ping" -UseBasicParsing -TimeoutSec 5
+                  if ($response.StatusCode -eq 200) {
+                      $success = $true
+                      break
+                  }
+              } catch {
+                  Write-Host "Mattermost is not ready yet. Retrying in 10s... ($($retryCount+1)/$maxRetries)"
+              }
+              Start-Sleep -Seconds 10
+              $retryCount++
+          }
+          
+          if ($success) {
               Write-Host "Mattermost upgraded successfully and running on Postgres!"
-            } else {
-              throw "Unexpected status code: $($response.StatusCode)"
-            }
-          } catch {
-            Write-Error "Application health check failed."
-            docker compose -f $env:COMPOSE_FILE logs
-            exit 1
+          } else {
+              Write-Error "Application health check failed after multiple retries."
+              docker compose -f $env:COMPOSE_FILE logs
+              exit 1
           }
