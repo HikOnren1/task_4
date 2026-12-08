@@ -52,16 +52,16 @@ jobs:
         run: |
           Write-Host "Starting legacy MySQL stack for migration..."
           docker compose -f legacy/docker-compose.yml up -d mattermost-mysql
+          Write-Host "Waiting for MySQL to initialize (10s)..."
           Start-Sleep -Seconds 10
 
-      # 3. Бэкап MySQL
+      # 3. Бэкап MySQL (пароль берется изнутри контейнера)
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
           Write-Host "Creating backup: $backupName"
-          # Теперь база гарантированно запущена
-          docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost | Out-File -FilePath $backupName -Encoding utf8
+          docker exec mattermost-mysql sh -c 'mysqldump -u root -p"$MYSQL_ROOT_PASSWORD" mattermost' | Out-File -FilePath $backupName -Encoding utf8
           Write-Host "Backup saved as $backupName"
 
       # 4. Поднятие PostgreSQL
@@ -69,30 +69,30 @@ jobs:
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           docker compose -f $env:COMPOSE_FILE up -d mattermost-postgres
-          Write-Host "Waiting for PostgreSQL to initialize..."
+          Write-Host "Waiting for PostgreSQL to initialize (15s)..."
           Start-Sleep -Seconds 15
 
-      # 5. Перенос данных pgloader
+      # 5. Перенос данных pgloader (пароли жестко прописаны из compose-файлов)
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           Write-Host "Migrating data..."
           docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader `
             --with "include drop" `
-            "mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost" `
-            "postgresql://mmuser:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost"
+            "mysql://root:MM_ROOT_PASSWORD@mattermost-mysql/mattermost" `
+            "postgresql://mmuser:MM_PG_PASSWORD@mattermost-postgres/mattermost"
 
       # 6. Установка флага
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           New-Item -ItemType File -Path "$env:USERPROFILE\.mattermost_migration_completed" -Force
+          Write-Host "Flag file created."
 
-      # 7. Развертывание продакшн-стека (ТЕПЕРЬ убиваем старый MySQL)
+      # 7. Развертывание продакшн-стека (Убиваем старые контейнеры)
       - name: Deploy Upgraded Stack
         run: |
           Write-Host "Migration done. Removing legacy containers to free up names and ports..."
-          # Принудительно убиваем старую версию Mattermost и MySQL
           docker rm -f mattermost 2>$null
           docker rm -f mattermost-mysql 2>$null
           
