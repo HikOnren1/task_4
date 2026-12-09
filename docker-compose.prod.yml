@@ -6,7 +6,6 @@ services:
       - "8065:8065"
     environment:
       - MM_SQLSETTINGS_DRIVERNAME=postgres
-      # МЕНЯЕМ ЗДЕСЬ:
       - MM_SQLSETTINGS_DATASOURCE=postgres://postgres:PostgresPassword123@mattermost-postgres:5432/mattermost?sslmode=disable
       - MM_SERVICESETTINGS_SITEURL=http://localhost:8065
       - MM_TEAMSETTINGS_ENABLEOPENSERVER=false
@@ -14,7 +13,7 @@ services:
       - mattermost_data:/mattermost/data
       - mattermost_logs:/mattermost/logs
     networks:
-      - mattermost_network
+      - mattermost_migration_net
     depends_on:
       - db-postgres
     restart: unless-stopped
@@ -29,12 +28,12 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
-      - mattermost_network
+      - mattermost_migration_net
     restart: unless-stopped
 
 networks:
-  mattermost_network:
-    driver: bridge
+  mattermost_migration_net:
+    external: true
 
 volumes:
   mattermost_data:

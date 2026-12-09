@@ -8,12 +8,12 @@ services:
       - MM_SQLSETTINGS_DRIVERNAME=mysql
       - MM_SQLSETTINGS_DATASOURCE=root:Password123@tcp(mattermost-mysql:3306)/mattermost?charset=utf8mb4,utf8&writeTimeout=30s
       - MM_SERVICESETTINGS_SITEURL=http://localhost:8065
-      - MM_TEAMSSETTINGS_ENABLEOPENSERVER=false
+      - MM_TEAMSETTINGS_ENABLEOPENSERVER=false
     volumes:
       - mattermost_data:/mattermost/data
       - mattermost_logs:/mattermost/logs
     networks:
-      - mattermost_network
+      - mattermost_migration_net
     depends_on:
       - mattermost-mysql
     restart: unless-stopped
@@ -29,18 +29,14 @@ services:
     volumes:
       - mysql_data:/var/lib/mysql
     networks:
-      - mattermost_network
+      - mattermost_migration_net
     restart: unless-stopped
 
 networks:
-  mattermost_network:
-    driver: bridge
+  mattermost_migration_net:
+    external: true
 
 volumes:
   mattermost_data:
   mattermost_logs:
   mysql_data:
-
-  networks:
-  mattermost_migration_net:
-    external: true
