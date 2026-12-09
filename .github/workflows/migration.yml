@@ -11,89 +11,85 @@ env:
 jobs:
   migrate-and-deploy:
     runs-on: self-hosted
-    
-    # Указываем GitHub Actions использовать Bash, иначе на Windows он запустит PowerShell и упадет
     defaults:
       run:
-        shell: bash
+        shell: powershell
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 1. Проверка идемпотентности: выполнялась ли миграция ранее?
       - name: Check Migration Status
         id: check_status
         run: |
-          if [ -f "/home/runner/.mattermost_migration_completed" ]; then
-            echo "✓ Database already migrated to PostgreSQL. Skipping data transfer."
-            echo "already_migrated=true" >> $GITHUB_OUTPUT
-          else
-            echo "⚠ Migration required."
-            echo "already_migrated=false" >> $GITHUB_OUTPUT
-          fi
+          $migrationFile = "/home/runner/.mattermost_migration_completed"
+          if (Test-Path $migrationFile) {
+            Write-Host "✓ Database already migrated to PostgreSQL. Skipping data transfer."
+            "already_migrated=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "⚠ Migration required."
+            "already_migrated=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
 
-      # 2. Создание резервной копии MySQL перед началом работ
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          echo "⏳ Creating timestamped backup of MySQL..."
-          BACKUP_NAME="mattermost_mysql_backup_${{ github.run_id }}.sql"
+          Write-Host "⏳ Creating timestamped backup of MySQL..."
+          $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
           
-          if docker ps | grep -q "mattermost-mysql"; then
-            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $BACKUP_NAME
-            echo "✅ Backup successfully saved as $BACKUP_NAME"
-          else
-            echo "❌ Error: Legacy MySQL container is not running!"
+          if (docker ps | Select-String -Pattern "mattermost-mysql") {
+            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $backupName
+            Write-Host "✅ Backup successfully saved as $backupName"
+          } else {
+            Write-Host "❌ Error: Legacy MySQL container is not running!"
             exit 1
-          fi
+          }
 
-      # 3. Поднятие временного контейнера PostgreSQL для приема данных
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           docker compose -f ${{ env.COMPOSE_FILE }} up -d db-postgres
-          echo "⏳ Waiting for PostgreSQL to initialize..."
-          sleep 10
+          Write-Host "⏳ Waiting for PostgreSQL to initialize..."
+          Start-Sleep -Seconds 10
 
-      # 4. Гетерогенная миграция данных с помощью pgloader
       - name: Run pgloader (With Schema Drop for Idempotency)
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          echo "🚀 Migrating schema and data from MySQL to PostgreSQL..."
-          docker run --rm --network=task_4_1_mattermost_network mattermost/mattermost-pgloader:latest pgloader \
-            --with "include drop" \
-            mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost \
+          Write-Host "🚀 Migrating schema and data from MySQL to PostgreSQL..."
+          docker run --rm --network=task_4_1_mattermost_network mattermost/mattermost-pgloader:latest pgloader `
+            --with "include drop" `
+            mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost `
             postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost
 
-      # 5. Установка маркерного флаг-файла успешной миграции
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          touch /home/runner/.mattermost_migration_completed
-          echo "✅ Migration marked as completed."
+          New-Item -ItemType File -Path "C:\Users\runner\.mattermost_migration_completed" -Force
+          Write-Host "✅ Migration marked as completed."
 
-      # 6. Развертывание обновленного продакшн-стека
       - name: Deploy Upgraded Stack
         run: |
-          echo "🚀 Launching Upgraded Mattermost Stack..."
+          Write-Host "🚀 Launching Upgraded Mattermost Stack..."
           docker compose -f ${{ env.COMPOSE_FILE }} up -d --remove-orphans
-          echo "⏳ Waiting for Mattermost to apply internal database updates..."
-          sleep 30
+          Write-Host "⏳ Waiting for Mattermost to apply internal database updates..."
+          Start-Sleep -Seconds 30
 
-      # 7. Автоматическое тестирование работоспособности и сохранности данных
       - name: Run Health Checks & Verify Data
         run: |
-          echo "🩺 Running Smoke Tests..."
-          for i in {1..6}; do
-            if curl -s -f http://localhost:8065/api/v4/system/ping > /dev/null; then
-              echo "✅ Mattermost upgraded successfully and running on Postgres!"
-              exit 0
-            fi
-            echo "Waiting for Mattermost... ($i/6)"
-            sleep 10
-          done
+          Write-Host "🩺 Running Smoke Tests..."
+          for ($i = 1; $i -le 6; $i++) {
+            try {
+              $response = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -ErrorAction Stop
+              if ($response.StatusCode -eq 200) {
+                Write-Host "✅ Mattermost upgraded successfully and running on Postgres!"
+                exit 0
+              }
+            } catch {
+              Write-Host "Waiting for Mattermost... ($i/6)"
+              Start-Sleep -Seconds 10
+            }
+          }
           
-          echo "❌ Application health check failed. Fetching logs..."
+          Write-Host "❌ Application health check failed. Fetching logs..."
           docker compose -f ${{ env.COMPOSE_FILE }} logs mattermost
           exit 1
