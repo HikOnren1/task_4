@@ -22,74 +22,44 @@ jobs:
       - name: Check Migration Status
         id: check_status
         run: |
-          $migrationFile = "/home/runner/.mattermost_migration_completed"
-          if (Test-Path $migrationFile) {
-            Write-Host "✓ Database already migrated to PostgreSQL. Skipping data transfer."
-            "already_migrated=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            Write-Host "⚠ Migration required."
-            "already_migrated=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+          $file = "C:\mattermost_migration_completed"
+          if (Test-Path $file) { echo "already_migrated=true" >> $env:GITHUB_OUTPUT } else { echo "already_migrated=false" >> $env:GITHUB_OUTPUT }
 
       - name: Backup Legacy MySQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          Write-Host "⏳ Creating timestamped backup of MySQL..."
           $backupName = "mattermost_mysql_backup_${{ github.run_id }}.sql"
-          
-          if (docker ps | Select-String -Pattern "mattermost-mysql") {
-            docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $backupName
-            Write-Host "✅ Backup successfully saved as $backupName"
-          } else {
-            Write-Host "❌ Error: Legacy MySQL container is not running!"
-            exit 1
-          }
+          docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $backupName
 
       - name: Start Target PostgreSQL
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           docker compose -f ${{ env.COMPOSE_FILE }} up -d db-postgres
-          Write-Host "⏳ Waiting for PostgreSQL to initialize..."
           Start-Sleep -Seconds 10
 
-      - name: Run pgloader (With Schema Drop for Idempotency)
+      - name: Run pgloader
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          Write-Host "🚀 Migrating schema and data from MySQL to PostgreSQL..."
-          docker run --rm --network=task_4_1_mattermost_network mattermost/mattermost-pgloader:latest pgloader `
-            --with "include drop" `
-            mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost `
-            postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost
+          docker run --rm --network=task_4_1_mattermost_network mattermost/mattermost-pgloader:latest pgloader --with "include drop" mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost postgresql://postgres:${{ secrets.DB_POSTGRES_PASSWORD }}@mattermost-postgres/mattermost
 
       - name: Mark Migration as Completed
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
-          New-Item -ItemType File -Path "C:\Users\runner\.mattermost_migration_completed" -Force
-          Write-Host "✅ Migration marked as completed."
+          New-Item -ItemType File -Path "C:\mattermost_migration_completed" -Force
 
       - name: Deploy Upgraded Stack
         run: |
-          Write-Host "🚀 Launching Upgraded Mattermost Stack..."
           docker compose -f ${{ env.COMPOSE_FILE }} up -d --remove-orphans
-          Write-Host "⏳ Waiting for Mattermost to apply internal database updates..."
           Start-Sleep -Seconds 30
 
-      - name: Run Health Checks & Verify Data
+      - name: Run Health Checks
         run: |
-          Write-Host "🩺 Running Smoke Tests..."
-          for ($i = 1; $i -le 6; $i++) {
+          for ($i=1; $i -le 6; $i++) {
             try {
-              $response = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -ErrorAction Stop
-              if ($response.StatusCode -eq 200) {
-                Write-Host "✅ Mattermost upgraded successfully and running on Postgres!"
-                exit 0
-              }
+              $r = Invoke-WebRequest -Uri "http://localhost:8065/api/v4/system/ping" -UseBasicParsing -ErrorAction Stop
+              if ($r.StatusCode -eq 200) { echo "Success"; exit 0 }
             } catch {
-              Write-Host "Waiting for Mattermost... ($i/6)"
               Start-Sleep -Seconds 10
             }
           }
-          
-          Write-Host "❌ Application health check failed. Fetching logs..."
-          docker compose -f ${{ env.COMPOSE_FILE }} logs mattermost
           exit 1
