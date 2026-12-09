@@ -11,6 +11,11 @@ env:
 jobs:
   migrate-and-deploy:
     runs-on: self-hosted
+    
+    # Указываем GitHub Actions использовать Bash, иначе на Windows он запустит PowerShell и упадет
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout code
@@ -33,11 +38,9 @@ jobs:
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           echo "⏳ Creating timestamped backup of MySQL..."
-          # Генерируем имя файла с датой и ID запуска
           BACKUP_NAME="mattermost_mysql_backup_${{ github.run_id }}.sql"
           
           if docker ps | grep -q "mattermost-mysql"; then
-            # Делаем дамп базы
             docker exec mattermost-mysql mysqldump -u root -p${{ secrets.DB_MYSQL_ROOT_PASSWORD }} mattermost > $BACKUP_NAME
             echo "✅ Backup successfully saved as $BACKUP_NAME"
           else
@@ -58,8 +61,6 @@ jobs:
         if: steps.check_status.outputs.already_migrated == 'false'
         run: |
           echo "🚀 Migrating schema and data from MySQL to PostgreSQL..."
-          # Используем официальный образ pgloader и флаг include drop
-          # ВАЖНО: сеть должна совпадать с той, что в docker-compose.prod.yml
           docker run --rm --network=task_4_1_mattermost_network mattermost/mattermost-pgloader:latest pgloader \
             --with "include drop" \
             mysql://root:${{ secrets.DB_MYSQL_ROOT_PASSWORD }}@mattermost-mysql/mattermost \
@@ -76,7 +77,6 @@ jobs:
       - name: Deploy Upgraded Stack
         run: |
           echo "🚀 Launching Upgraded Mattermost Stack..."
-          # --remove-orphans автоматически остановит и удалит старый контейнер MySQL
           docker compose -f ${{ env.COMPOSE_FILE }} up -d --remove-orphans
           echo "⏳ Waiting for Mattermost to apply internal database updates..."
           sleep 30
@@ -85,7 +85,6 @@ jobs:
       - name: Run Health Checks & Verify Data
         run: |
           echo "🩺 Running Smoke Tests..."
-          # Ждем, пока Mattermost поднимется (до 60 секунд)
           for i in {1..6}; do
             if curl -s -f http://localhost:8065/api/v4/system/ping > /dev/null; then
               echo "✅ Mattermost upgraded successfully and running on Postgres!"
@@ -95,7 +94,6 @@ jobs:
             sleep 10
           done
           
-          # Если цикл закончился, а ответа нет — выводим логи и падаем с ошибкой
           echo "❌ Application health check failed. Fetching logs..."
           docker compose -f ${{ env.COMPOSE_FILE }} logs mattermost
           exit 1
