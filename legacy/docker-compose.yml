@@ -40,3 +40,7 @@ volumes:
   mattermost_data:
   mattermost_logs:
   mysql_data:
+
+  networks:
+  mattermost_migration_net:
+    external: true
